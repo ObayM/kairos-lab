@@ -176,17 +176,20 @@ fn front(all: &[Value], shown: &[Shown]) -> Vec<String> {
             Some(p) => (json!("agent_terminal"), json!(p)),
             None => (json!("other"), Value::Null),
         };
+        // The second window is a plain terminal in its project until its agent has started.
+        let starting = (json!("terminal"), json!(SECOND));
+        let fits = |seen: &(Value, Value)| *seen == want || (project.is_none() && *seen == starting);
         let had = || project.map_or("a window that is no project's".to_string(), |p| format!("agent_terminal in {p}"));
         // A window shown for less than LOOKS seconds is checked just before the next one.
         let at = (from + LOOKS).min(to - 0.001);
         match focus.iter().rev().find(|f| f.0 <= at) {
-            Some((_, seen)) if *seen == want => {}
+            Some((_, seen)) if fits(seen) => {}
             Some((_, seen)) => problems.push(format!("{LOOKS} s after +{:.0} s the window in front was {} in project {}, the person had {}", from - first, seen.0, seen.1, had())),
             None => problems.push(format!("Kairos reported no window by +{:.0} s", from - first + LOOKS)),
         }
         // The next switch can show a moment before the lab writes it down.
         for (ts, seen) in focus.iter().filter(|f| f.0 > from + LOOKS && f.0 < to - 1.0) {
-            if *seen != want {
+            if !fits(seen) {
                 problems.push(format!("at +{:.0} s the window in front became {} in project {}, the person had {}", ts - first, seen.0, seen.1, had()));
             }
         }
