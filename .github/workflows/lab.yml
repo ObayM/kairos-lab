@@ -38,7 +38,8 @@ env:
   VSCODE: ''
   # Non-empty: only each run's first turns, with no credit check, for trying a fix in a minute.
   QUICK: ''
-  # The lines are split over up to this many jobs per system, which run at the same time.
+  # The lines are split over up to this many jobs per system, which run at the same time. Macs get 5: the account can't
+  # have more at once, and GitHub drops the ones that wait too long.
   MAX_SHARDS: 10
   GITHUB_TOKEN: ${{ github.token }}
 jobs:
@@ -82,7 +83,7 @@ jobs:
             {os: "macos-latest", target: "macos-aarch64", system: "macos"},
             {os: "macos-15-intel", target: "macos-x86_64", system: "intel"}]
             | map(. as $o | select($systems | contains($o.system)))
-            | {include: [.[] as $s | range($shards) | $s + {shard: ., shards: $shards}]}')
+            | {include: [.[] as $s | (if $s.system == "macos" then ([$shards, 5] | min) else $shards end) as $n | range($n) | $s + {shard: ., shards: $n}]}')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
   run:
     needs: plan
