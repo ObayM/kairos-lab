@@ -49,6 +49,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       candidate: ${{ steps.plan.outputs.candidate }}
       branch: ${{ steps.plan.outputs.branch }}
+      repo: ${{ steps.plan.outputs.repo }}
     steps:
       - uses: actions/checkout@v4
       - id: plan
@@ -59,13 +60,17 @@ jobs:
           fi
           [ "$SYSTEMS" != all ] || SYSTEMS="linux windows macos"
           if [ -n "$CANDIDATE" ]; then
-            case "$CANDIDATE" in
-              *[!0-9]*) id=$(gh run list -R hackclub/kairos --workflow ci.yml --branch "$CANDIDATE" --limit 1 --json databaseId --jq '.[0].databaseId'); branch=$CANDIDATE ;;
-              *) id=$CANDIDATE; branch=$(gh api "repos/hackclub/kairos/actions/runs/$CANDIDATE" --jq .head_branch) ;;
-            esac
+            # Bug branches run ci in ObayM/kairos-ci, main and tags in hackclub/kairos.
+            for repo in ObayM/kairos-ci hackclub/kairos; do
+              case "$CANDIDATE" in
+                *[!0-9]*) id=$(gh run list -R "$repo" --workflow ci.yml --branch "$CANDIDATE" --limit 1 --json databaseId --jq '.[0].databaseId // empty'); branch=$CANDIDATE ;;
+                *) id=$CANDIDATE; branch=$(gh api "repos/$repo/actions/runs/$CANDIDATE" --jq .head_branch 2> /dev/null) || id="" ;;
+              esac
+              [ -z "$id" ] || break
+            done
             [ -n "$id" ] || { echo "no ci run for $CANDIDATE"; exit 1; }
-            echo "ci run $id, branch $branch"
-            printf 'candidate=%s\nbranch=%s\n' "$id" "$branch" >> "$GITHUB_OUTPUT"
+            echo "ci run $id in $repo, branch $branch"
+            printf 'candidate=%s\nbranch=%s\nrepo=%s\n' "$id" "$branch" "$repo" >> "$GITHUB_OUTPUT"
           fi
           # The same lines ci/all.sh runs.
           n=0
@@ -97,6 +102,7 @@ jobs:
       SHARDS: ${{ matrix.shards }}
       CANDIDATE: ${{ needs.plan.outputs.candidate }}
       BRANCH: ${{ needs.plan.outputs.branch }}
+      CANDIDATE_REPO: ${{ needs.plan.outputs.repo }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -106,7 +112,7 @@ jobs:
       - shell: bash
         run: |
           if [ -n "$CANDIDATE" ]; then
-            sed -i.bak "s|branch = \"main\"|branch = \"$BRANCH\"|" Cargo.toml
+            sed -i.bak "s|hackclub/kairos\", branch = \"main\"|$CANDIDATE_REPO\", branch = \"$BRANCH\"|" Cargo.toml
           fi
           cargo update -p kairos-core && cargo build --release --locked
       - name: the kairosd to test
@@ -115,11 +121,11 @@ jobs:
           if [ -n "$CANDIDATE" ]; then
             echo "kairosd from ci run $CANDIDATE"
             name=kairos-${{ matrix.target }}
-            until gh api "repos/hackclub/kairos/actions/runs/$CANDIDATE/artifacts" --jq '.artifacts[].name' | tr -d '\r' | grep -qx "$name"; do
-              [ "$(gh api "repos/hackclub/kairos/actions/runs/$CANDIDATE" --jq .status | tr -d '\r')" != completed ] || { echo "it has no $name"; exit 1; }
+            until gh api "repos/$CANDIDATE_REPO/actions/runs/$CANDIDATE/artifacts" --jq '.artifacts[].name' | tr -d '\r' | grep -qx "$name"; do
+              [ "$(gh api "repos/$CANDIDATE_REPO/actions/runs/$CANDIDATE" --jq .status | tr -d '\r')" != completed ] || { echo "it has no $name"; exit 1; }
               sleep 10
             done
-            gh run download "$CANDIDATE" -R hackclub/kairos -n "$name" -D "dist/${{ matrix.target }}"
+            gh run download "$CANDIDATE" -R "$CANDIDATE_REPO" -n "$name" -D "dist/${{ matrix.target }}"
             chmod +x dist/${{ matrix.target }}/kairos*
             exit 0
           fi
