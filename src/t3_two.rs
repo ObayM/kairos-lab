@@ -479,113 +479,101 @@ fn click_confirm_dialog(page: &mut Page) -> bool {
     page.click_at(find, "dialog confirm button").is_ok()
 }
 
-fn pair_desktop(exe: &Path, home: &Path, page: &mut Page, bridge: &Value, out: &Path) -> Result<()> {
+fn set_input(page: &mut Page, selector: &str, value: &str) -> Result<bool> {
+    let v = page.eval(&format!(
+        r#"(() => {{
+            const inp = document.querySelector({selector:?});
+            if (!inp) return false;
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            inp.focus();
+            if (setter) setter.call(inp, {value:?}); else inp.value = {value:?};
+            inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return true;
+        }})()"#
+    ))?;
+    Ok(v == json!(true))
+}
+
+fn pair_desktop(_exe: &Path, _home: &Path, page: &mut Page, bridge: &Value, out: &Path) -> Result<()> {
     finish_onboarding(page);
     let _ = fs::write(out.join("page-onboarded.txt"), page.text().unwrap_or_default());
 
-    let pair_url = bridge["t3_pair_url"].as_str().context("no t3_pair_url")?;
-    let direct_pair = bridge["t3_direct_pair"].as_str().context("no t3_direct_pair")?;
     let t3_url = bridge["t3_url"].as_str().context("no t3_url")?;
+    let t3_cred = bridge["t3_cred"].as_str().context("no t3_cred")?;
 
-    let send_link = |url: &str| {
-        let mut cmd = Command::new(exe);
-        cmd.arg(url).env("HOME", home).env("USERPROFILE", home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        if cfg!(target_os = "linux") {
-            cmd.args(["--no-sandbox", "--disable-gpu"]);
-        }
-        let _ = cmd.spawn();
-    };
-
-    eprintln!("t3-client: sending t3code://pair?pairingUrl= link");
-    send_link(pair_url);
-    let until = Instant::now() + Duration::from_secs(30);
-    let mut clicked_confirm = false;
-    while Instant::now() < until {
-        let t = page.text().unwrap_or_default();
-        if t.contains(THREAD_TITLE) || t.contains(PROJECT) {
-            return Ok(());
-        }
-        if t.contains("Start without an agent") {
-            let _ = page.click("Start without an agent");
-            sleep(Duration::from_secs(2));
-            continue;
-        }
-        if t.contains("Start without a project") {
-            let _ = page.click("Start without a project");
-            sleep(Duration::from_secs(2));
-            continue;
-        }
-        if !clicked_confirm && (t.contains("trycloudflare.com") || t.contains("Add the backend") || t.contains("Add environment") || t.contains("Pair")) {
-            let _ = fs::write(out.join("page-pair-dialog.txt"), &t);
-            eprintln!("t3-client: pair dialog text:\n{}", t.chars().take(600).collect::<String>());
-            if click_confirm_dialog(page) {
-                clicked_confirm = true;
-                sleep(Duration::from_secs(4));
-                continue;
-            }
-        }
-        sleep(Duration::from_secs(1));
-    }
-
-    let before_fb = page.text().unwrap_or_default();
-    let _ = fs::write(out.join("page-before-fallback.txt"), &before_fb);
-    eprintln!("t3-client: link did not finish pairing, trying Settings UI");
-
-    // Fallback: open Settings -> Environments/Connections -> paste direct pairing URL.
-    let _ = page.click_at(
+    page.click_at(
         r#"[...document.querySelectorAll('button, a, [role=button]')].find(e => {
             const l = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.innerText || '')).toLowerCase();
             return l.includes('settings') && e.getBoundingClientRect().width > 0;
         })"#,
         "Settings",
-    );
+    )?;
     sleep(Duration::from_secs(2));
-    for tab in ["Environments", "Connections", "Sharing & access", "Remote"] {
-        if page.text().unwrap_or_default().contains(tab) {
-            let _ = page.click(tab);
-            sleep(Duration::from_secs(1));
-        }
-    }
+    page.wait_for(&["Environments"], Duration::from_secs(15))?;
+    page.click("Environments")?;
+    sleep(Duration::from_secs(2));
     let _ = fs::write(out.join("page-settings.txt"), page.text().unwrap_or_default());
-    for btn in ["Add environment", "Add connection", "Add remote", "Pair", "Add server"] {
-        if page.text().unwrap_or_default().contains(btn) {
-            let _ = page.click(btn);
-            sleep(Duration::from_secs(1));
-            break;
-        }
-    }
-    let _ = fs::write(out.join("page-add-env.txt"), page.text().unwrap_or_default());
-    let pasted = page.eval(&format!(
-        r#"(() => {{
-            const inp = [...document.querySelectorAll('input, textarea')].find(e => {{
-                const r = e.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            }});
-            if (!inp) return false;
-            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(inp), 'value')?.set;
-            inp.focus();
-            if (setter) setter.call(inp, {direct_pair:?}); else inp.value = {direct_pair:?};
-            inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            return true;
-        }})()"#
-    ));
-    eprintln!("t3-client: pasted direct_pair into settings input = {pasted:?}");
-    sleep(Duration::from_secs(1));
-    let _ = click_confirm_dialog(page);
-    let _ = page.click("Connect");
-    sleep(Duration::from_secs(5));
 
-    let until = Instant::now() + Duration::from_secs(25);
+    let opened = page.click_at(
+        r#"document.querySelector('[aria-label="Add environment"]') || [...document.querySelectorAll('button')].find(b => {
+            const r = b.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && (b.innerText || '').trim().toLowerCase() === 'add environment';
+        })"#,
+        "Add environment",
+    );
+    if opened.is_err() {
+        let _ = page.click("Connections");
+        sleep(Duration::from_secs(1));
+        page.click_at(
+            r#"document.querySelector('[aria-label="Add environment"]') || [...document.querySelectorAll('button')].find(b => {
+                const r = b.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && (b.innerText || '').trim().toLowerCase() === 'add environment';
+            })"#,
+            "Add environment",
+        )?;
+    }
+    sleep(Duration::from_secs(2));
+    let _ = fs::write(out.join("page-add-env.txt"), page.text().unwrap_or_default());
+
+    let host_ok = set_input(page, r#"input[placeholder="backend.example.com"]"#, t3_url)?;
+    let code_ok = set_input(page, r#"input[placeholder="PAIRCODE"]"#, t3_cred)?;
+    eprintln!("t3-client: Add Environment filled host={host_ok} code={code_ok}");
+    if !host_ok || !code_ok {
+        bail!("could not find Add Environment inputs. Page:\n{}", page.text().unwrap_or_default());
+    }
+    sleep(Duration::from_millis(500));
+    if !click_confirm_dialog(page) {
+        let _ = page.click("Connect");
+    }
+    sleep(Duration::from_secs(5));
+    let _ = fs::write(out.join("page-pair-submit.txt"), page.text().unwrap_or_default());
+
+    // Wait for the dialog to close / environment to connect, then go back to threads view.
+    let until = Instant::now() + Duration::from_secs(40);
     while Instant::now() < until {
         let t = page.text().unwrap_or_default();
         if t.contains(THREAD_TITLE) || t.contains(PROJECT) {
             return Ok(());
         }
+        // Once pairing succeeds, leave Settings via Escape or clicking the back/Code button.
+        let dlg_open = page.eval("!!document.querySelector('[role=dialog], [role=alertdialog]')").unwrap_or(json!(false)) == json!(true);
+        if !dlg_open && t.contains("Preferences") && t.contains("Environments") {
+            let _ = page.key("Escape");
+            sleep(Duration::from_secs(1));
+            let _ = page.click_at(
+                r#"[...document.querySelectorAll('button, a, [role=button]')].find(e => {
+                    const r = e.getBoundingClientRect();
+                    const l = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.innerText || '')).trim().toLowerCase();
+                    return r.width > 0 && r.height > 0 && (l === 'back' || l === 'close settings' || l === 'back to app' || l === 'code');
+                })"#,
+                "leave settings",
+            );
+            sleep(Duration::from_secs(2));
+        }
         sleep(Duration::from_secs(1));
     }
 
-    let _ = t3_url;
     bail!("could not pair desktop app with remote host. Page:\n{}", page.text().unwrap_or_default())
 }
 
