@@ -152,17 +152,21 @@ fn t3_pairing_json(t3: &Path, home: &Path) -> Result<Value> {
 
 fn wait_http(url: &str, within: Duration) -> Result<()> {
     let until = Instant::now() + within;
+    let mut last = String::new();
     while Instant::now() < until {
-        let ok = Command::new("curl").args(["-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", url]).output();
-        if let Ok(o) = ok {
-            let code = String::from_utf8_lossy(&o.stdout);
-            if matches!(code.trim(), "200" | "301" | "302" | "307" | "308" | "401" | "404") {
-                return Ok(());
+        match Command::new("curl").args(["-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", url]).output() {
+            Ok(o) => {
+                let code = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if matches!(code.as_str(), "200" | "301" | "302" | "307" | "308" | "401" | "404") {
+                    return Ok(());
+                }
+                last = format!("code={code} stderr={}", String::from_utf8_lossy(&o.stderr).trim());
             }
+            Err(e) => last = e.to_string(),
         }
-        sleep(Duration::from_secs(1));
+        sleep(Duration::from_secs(2));
     }
-    bail!("{url} never answered")
+    bail!("{url} never answered ({last})")
 }
 
 fn copy_events(kd: &Path, to: &Path) -> Result<()> {
@@ -333,7 +337,7 @@ pub fn host(args: &[String]) -> Result<bool> {
     eprintln!("t3-host: seed turn finished");
     sleep(Duration::from_secs(10));
 
-    wait_http(&t3_url, Duration::from_secs(60))?;
+    wait_http(&t3_url, Duration::from_secs(120))?;
     let client_pair = t3_pairing_json(&t3, &home)?;
     let cred = client_pair["credential"].as_str().context("no credential for client")?.to_string();
     let direct_pair = format!("{}#token={}", t3_url.trim_end_matches('/'), urlenc(&cred));
@@ -536,17 +540,29 @@ fn pair_desktop(_exe: &Path, _home: &Path, page: &mut Page, bridge: &Value, out:
     sleep(Duration::from_secs(2));
     let _ = fs::write(out.join("page-add-env.txt"), page.text().unwrap_or_default());
 
-    let host_ok = set_input(page, r#"input[placeholder="backend.example.com"]"#, t3_url)?;
-    let code_ok = set_input(page, r#"input[placeholder="PAIRCODE"]"#, t3_cred)?;
-    eprintln!("t3-client: Add Environment filled host={host_ok} code={code_ok}");
-    if !host_ok || !code_ok {
-        bail!("could not find Add Environment inputs. Page:\n{}", page.text().unwrap_or_default());
-    }
+    let host_sel = r#"document.querySelector('input[placeholder="backend.example.com"]')"#;
+    let code_sel = r#"document.querySelector('input[placeholder="PAIRCODE"]')"#;
+    page.click_at(host_sel, "Host input")?;
+    page.type_text(t3_url)?;
+    page.click_at(code_sel, "Pairing code input")?;
+    page.type_text(t3_cred)?;
+    let vals = page.eval(r#"[document.querySelector('input[placeholder="backend.example.com"]')?.value?.length || 0, document.querySelector('input[placeholder="PAIRCODE"]')?.value?.length || 0]"#);
+    eprintln!("t3-client: Add Environment typed host/code lengths = {vals:?}");
+    let _ = set_input;
+    let _ = click_confirm_dialog;
     sleep(Duration::from_millis(500));
-    if !click_confirm_dialog(page) {
-        let _ = page.click("Connect");
-    }
-    sleep(Duration::from_secs(5));
+    let submit_sel = r#"(() => {
+        const btns = [...document.querySelectorAll('button')].filter(b => {
+            const r = b.getBoundingClientRect();
+            const txt = (b.innerText || '').trim().toLowerCase();
+            return r.width > 0 && r.height > 0 && !b.disabled && txt === 'add environment';
+        });
+        return btns[btns.length - 1] || null;
+    })()"#;
+    let count = page.eval(r#"[...document.querySelectorAll('button')].filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (b.innerText || '').trim().toLowerCase() === 'add environment'; }).length"#);
+    eprintln!("t3-client: visible 'Add environment' buttons = {count:?}");
+    page.click_at(submit_sel, "Add environment submit")?;
+    sleep(Duration::from_secs(6));
     let _ = fs::write(out.join("page-pair-submit.txt"), page.text().unwrap_or_default());
 
     // Wait for the dialog to close / environment to connect, then go back to threads view.
