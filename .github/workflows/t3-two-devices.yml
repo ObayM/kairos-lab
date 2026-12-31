@@ -1,0 +1,300 @@
+name: t3-two-devices
+on:
+  push:
+    branches: [t3-two-devices]
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: kairos branch in ObayM/kairos-ci
+        default: release-020
+      run_label:
+        description: optional label for this run
+        default: "1"
+permissions:
+  contents: read
+  actions: read
+env:
+  CANDIDATE: ${{ inputs.candidate || 'release-020' }}
+  CANDIDATE_REPO: ObayM/kairos-ci
+  GITHUB_TOKEN: ${{ github.token }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.plan.outputs.run_id }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - id: plan
+        run: |
+          id=$(gh run list -R "$CANDIDATE_REPO" --workflow ci.yml --branch "$CANDIDATE" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          sha=$(gh run list -R "$CANDIDATE_REPO" --workflow ci.yml --branch "$CANDIDATE" --limit 1 --json headSha --jq '.[0].headSha // empty')
+          [ -n "$id" ] || { echo "no ci run for $CANDIDATE"; exit 1; }
+          echo "kairos-ci $CANDIDATE run $id sha $sha"
+          echo "run_id=$id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+  host:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CANDIDATE_RUN: ${{ needs.plan.outputs.run_id }}
+      CANDIDATE_SHA: ${{ needs.plan.outputs.sha }}
+      DATABASE_URL: postgres://kairos:dev@127.0.0.1:5432/kairos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: checkout kairos-ci
+        uses: actions/checkout@v4
+        with:
+          repository: ObayM/kairos-ci
+          ref: ${{ needs.plan.outputs.sha }}
+          path: kairos-src
+      - name: build lab and kairos-server
+        run: |
+          sed -i.bak "s|hackclub/kairos\", branch = \"main\"|$CANDIDATE_REPO\", branch = \"$CANDIDATE\"|" Cargo.toml
+          cargo update -p kairos-core && cargo build --release --locked
+          cargo build --release --locked -p kairos-server --manifest-path kairos-src/Cargo.toml
+      - name: download kairosd
+        run: |
+          gh run download "$CANDIDATE_RUN" -R "$CANDIDATE_REPO" -n kairos-linux-x86_64 -D dist/linux-x86_64
+          chmod +x dist/linux-x86_64/kairos*
+      - name: install postgres, t3 cli, cloudflared
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends postgresql postgresql-client curl ca-certificates jq python3
+          sudo service postgresql start
+          sudo -u postgres psql -qc "CREATE USER kairos PASSWORD 'dev' SUPERUSER;"
+          sudo -u postgres createdb -O kairos kairos
+          t3ver=$(gh api repos/pingdotgg/t3code/releases/latest --jq .tag_name)
+          ver=${t3ver#v}
+          echo "t3 version $ver"
+          mkdir -p "$RUNNER_TEMP/t3"
+          curl -fsSL -o "$RUNNER_TEMP/t3.tgz" "https://github.com/pingdotgg/t3code/releases/download/$t3ver/t3-$ver-linux-x64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/t3.tgz" -C "$RUNNER_TEMP/t3"
+          t3bin=$(find "$RUNNER_TEMP/t3" -type f -name t3 | head -1)
+          [ -n "$t3bin" ] || { ls -laR "$RUNNER_TEMP/t3"; exit 1; }
+          chmod +x "$t3bin"
+          echo "T3_BIN=$t3bin" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          python3 -m pip install -q --break-system-packages blake3
+      - name: start kairos-server and seed user
+        run: |
+          KAIROS_AUTH=mock BIND=127.0.0.1:8787 PUBLIC_URL=http://127.0.0.1:8787 DATABASE_URL="$DATABASE_URL" \
+            nohup ./kairos-src/target/release/kairos-server > "$RUNNER_TEMP/server.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/server.pid"
+          for i in $(seq 60); do curl -fsS http://127.0.0.1:8787/healthz && break; sleep 1; done
+          host_tok="kd_host_$(openssl rand -hex 20)"
+          client_tok="kd_client_$(openssl rand -hex 20)"
+          echo "HOST_TOK=$host_tok" >> "$GITHUB_ENV"
+          echo "CLIENT_TOK=$client_tok" >> "$GITHUB_ENV"
+          echo "::add-mask::$host_tok"
+          echo "::add-mask::$client_tok"
+          h_hash=$(python3 -c "import blake3,sys; print(blake3.blake3(sys.argv[1].encode()).hexdigest())" "$host_tok")
+          c_hash=$(python3 -c "import blake3,sys; print(blake3.blake3(sys.argv[1].encode()).hexdigest())" "$client_tok")
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q <<SQL
+          INSERT INTO users (hca_sub, username) VALUES ('t3two', 'tester');
+          INSERT INTO devices (user_id, token_hash, name, os) SELECT id, '$h_hash', 'host', 'linux' FROM users WHERE username='tester';
+          INSERT INTO devices (user_id, token_hash, name, os) SELECT id, '$c_hash', 'client', '${{ matrix.system }}' FROM users WHERE username='tester';
+          SQL
+          psql "$DATABASE_URL" -tAc "SELECT name, id FROM devices ORDER BY id;"
+      - name: start quick tunnels
+        run: |
+          start_tunnel() {
+            local name=$1 port=$2 log="$RUNNER_TEMP/cf-$name.log"
+            nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$port" > "$log" 2>&1 < /dev/null &
+            echo $! > "$RUNNER_TEMP/cf-$name.pid"
+            for i in $(seq 60); do
+              url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -1 || true)
+              if [ -n "$url" ]; then echo "$url"; return 0; fi
+              sleep 1
+            done
+            cat "$log" >&2
+            return 1
+          }
+          kurl=$(start_tunnel kairos 8787)
+          turl=$(start_tunnel t3 3773)
+          echo "::add-mask::$kurl"
+          echo "::add-mask::$turl"
+          echo "KAIROS_URL=$kurl" >> "$GITHUB_ENV"
+          echo "T3_URL=$turl" >> "$GITHUB_ENV"
+      - name: run host
+        run: |
+          mkdir -p "$RUNNER_TEMP/host-out" "$RUNNER_TEMP/bridge"
+          ./target/release/lab t3-host \
+            --kairosd dist/linux-x86_64/kairosd \
+            --work "$RUNNER_TEMP/work" \
+            --t3 "$T3_BIN" \
+            --t3-url "$T3_URL" \
+            --kairos-url "$KAIROS_URL" \
+            --host-token "$HOST_TOK" \
+            --client-token "$CLIENT_TOK" \
+            --bridge "$RUNNER_TEMP/bridge/bridge.json" \
+            --stop "$RUNNER_TEMP/stop" \
+            --out "$RUNNER_TEMP/host-out" > "$RUNNER_TEMP/host.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/host.pid"
+          for i in $(seq 240); do
+            [ -s "$RUNNER_TEMP/bridge/bridge.json" ] && break
+            kill -0 "$(cat "$RUNNER_TEMP/host.pid")" 2>/dev/null || { cat "$RUNNER_TEMP/host.log"; exit 1; }
+            sleep 1
+          done
+          [ -s "$RUNNER_TEMP/bridge/bridge.json" ] || { cat "$RUNNER_TEMP/host.log"; exit 1; }
+          echo "bridge ready"
+      - name: upload bridge
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-${{ matrix.system }}
+          path: ${{ runner.temp }}/bridge/bridge.json
+          retention-days: 1
+      - name: wait for client done
+        run: |
+          for i in $(seq 180); do
+            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | tr -d '\r')
+            if echo "$names" | grep -qx "client-done-${{ matrix.system }}"; then
+              echo "client finished"
+              break
+            fi
+            if echo "$names" | grep -qx "client-failed-${{ matrix.system }}"; then
+              echo "client failed"
+              break
+            fi
+            sleep 10
+          done
+          touch "$RUNNER_TEMP/stop"
+          wait "$(cat "$RUNNER_TEMP/host.pid")" || true
+          cat "$RUNNER_TEMP/host.log"
+      - name: check server spans
+        id: check
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-done-${{ matrix.system }}" -D "$RUNNER_TEMP/client-out" || \
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-failed-${{ matrix.system }}" -D "$RUNNER_TEMP/client-out" || true
+          kill "$(cat "$RUNNER_TEMP/cf-t3.pid")" "$(cat "$RUNNER_TEMP/cf-kairos.pid")" 2>/dev/null || true
+          sleep 5
+          psql "$DATABASE_URL" -tAc "SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT device_id, start_ts, end_ts, project, class, rule FROM spans ORDER BY start_ts, device_id) t;" > "$RUNNER_TEMP/spans-live.json"
+          psql "$DATABASE_URL" -tAc "SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT device_id, since, skew FROM device_clocks ORDER BY device_id, since) t;" > "$RUNNER_TEMP/clocks.json"
+          psql "$DATABASE_URL" -tAc "SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT device_id, count(*), min(ts), max(ts) FROM events GROUP BY device_id ORDER BY device_id) t;" > "$RUNNER_TEMP/event-counts.json"
+          echo "event counts: $(cat "$RUNNER_TEMP/event-counts.json")"
+          ./kairos-src/target/release/kairos-server rebuild tester
+          psql "$DATABASE_URL" -tAc "SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT device_id, start_ts, end_ts, project, class, rule FROM spans ORDER BY start_ts, device_id) t;" > "$RUNNER_TEMP/spans-rebuilt.json"
+          hdev=$(psql "$DATABASE_URL" -tAc "SELECT id FROM devices WHERE name='host';")
+          cdev=$(psql "$DATABASE_URL" -tAc "SELECT id FROM devices WHERE name='client';")
+          if [ ! -f "$RUNNER_TEMP/client-out/shown.json" ]; then
+            echo "client did not finish driving"
+            ls -la "$RUNNER_TEMP/client-out" || true
+            exit 1
+          fi
+          ./target/release/lab t3-check \
+            --client "$RUNNER_TEMP/client-out" \
+            --host "$RUNNER_TEMP/host-out" \
+            --spans "$RUNNER_TEMP/spans-live.json" \
+            --rebuilt "$RUNNER_TEMP/spans-rebuilt.json" \
+            --clocks "$RUNNER_TEMP/clocks.json" \
+            --project remoteproj \
+            --host-device "$hdev" \
+            --client-device "$cdev" | tee "$RUNNER_TEMP/result.txt"
+      - name: stop server
+        if: always()
+        run: |
+          for p in host server cf-t3 cf-kairos; do
+            [ -f "$RUNNER_TEMP/$p.pid" ] && kill "$(cat "$RUNNER_TEMP/$p.pid")" 2>/dev/null || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.system }}
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/spans-live.json
+            ${{ runner.temp }}/spans-rebuilt.json
+            ${{ runner.temp }}/clocks.json
+            ${{ runner.temp }}/event-counts.json
+            ${{ runner.temp }}/server.log
+            ${{ runner.temp }}/host.log
+            ${{ runner.temp }}/host-out
+            ${{ runner.temp }}/client-out
+          retention-days: 7
+  client:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux
+            os: ubuntu-latest
+            target: linux-x86_64
+          - system: windows
+            os: windows-latest
+            target: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CANDIDATE_RUN: ${{ needs.plan.outputs.run_id }}
+      CANDIDATE_SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build lab
+        shell: bash
+        run: |
+          sed -i.bak "s|hackclub/kairos\", branch = \"main\"|$CANDIDATE_REPO\", branch = \"$CANDIDATE\"|" Cargo.toml
+          cargo update -p kairos-core && cargo build --release --locked
+      - name: download kairosd
+        shell: bash
+        run: |
+          gh run download "$CANDIDATE_RUN" -R "$CANDIDATE_REPO" -n "kairos-${{ matrix.target }}" -D "dist/${{ matrix.target }}"
+          chmod +x dist/${{ matrix.target }}/kairos*
+      - name: wait for bridge
+        shell: bash
+        run: |
+          for i in $(seq 180); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | tr -d '\r' | grep -qx "bridge-${{ matrix.system }}"; then
+              break
+            fi
+            sleep 5
+          done
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "bridge-${{ matrix.system }}" -D "$RUNNER_TEMP/bridge"
+          [ -s "$RUNNER_TEMP/bridge/bridge.json" ] || { echo "bridge.json missing"; exit 1; }
+      - name: run client (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends xvfb openbox x11-utils xclip xdotool xprintidle xterm dbus-x11 libpipewire-0.3-0t64 libxkbcommon-x11-0
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1280x800x24 > /dev/null 2>&1 &
+          for i in $(seq 50); do xdpyinfo > /dev/null 2>&1 && break; sleep 0.2; done
+          openbox > /dev/null 2>&1 &
+          for i in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep 0.2; done
+          mkdir -p "$RUNNER_TEMP/client-out"
+          ./target/release/lab t3-client \
+            --kairosd dist/linux-x86_64/kairosd \
+            --work "$RUNNER_TEMP/work" \
+            --bridge "$RUNNER_TEMP/bridge/bridge.json" \
+            --out "$RUNNER_TEMP/client-out"
+      - name: run client (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/client-out"
+          ./target/release/lab.exe t3-client \
+            --kairosd dist/windows-x86_64/kairosd.exe \
+            --work "$RUNNER_TEMP/work" \
+            --bridge "$RUNNER_TEMP/bridge/bridge.json" \
+            --out "$RUNNER_TEMP/client-out"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: client-done-${{ matrix.system }}
+          path: ${{ runner.temp }}/client-out
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: client-failed-${{ matrix.system }}
+          path: ${{ runner.temp }}/client-out
+          retention-days: 7

@@ -8,6 +8,7 @@ mod pane;
 mod person;
 mod remote;
 mod scenario;
+mod t3_two;
 mod term;
 mod two;
 
@@ -1290,6 +1291,15 @@ fn run() -> Result<bool> {
     if std::env::args().nth(1).as_deref() == Some("credit") {
         credit::show(Path::new(&std::env::args().nth(2).context("usage: lab credit <kairosd folder>")?))?;
         return Ok(true);
+    }
+    if std::env::args().nth(1).as_deref() == Some("t3-host") {
+        return t3_two::host(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("t3-client") {
+        return t3_two::client(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("t3-check") {
+        return t3_two::check(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     let args = args()?;
     fs::create_dir_all(&args.work)?;

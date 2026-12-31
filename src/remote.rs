@@ -62,6 +62,11 @@ impl Client {
         let state = home.join(".t3").join("userdata").join("server-runtime.json");
         let state: Value = serde_json::from_str(&fs::read_to_string(&state).with_context(|| state.display().to_string())?)?;
         let origin = state["origin"].as_str().context("T3 Code's server names no address")?.trim_end_matches('/').to_string();
+        Client::from_code(&origin, &code, kind)
+    }
+
+    pub fn from_code(origin: &str, code: &str, kind: Kind) -> Result<Client> {
+        let origin = origin.trim_end_matches('/').to_string();
         let (label, device, os) = match kind {
             Kind::Phone => ("T3 Code Mobile", "mobile", "iOS"),
             Kind::Web => ("Firefox", "desktop", "Linux"),
@@ -70,7 +75,7 @@ impl Client {
         ask.args(["-sS", "-m", "30", "-X", "POST"]).arg(format!("{origin}/oauth/token"));
         for (k, v) in [
             ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
-            ("subject_token", code.as_str()),
+            ("subject_token", code),
             ("subject_token_type", "urn:t3:params:oauth:token-type:environment-bootstrap"),
             ("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
             ("client_label", label),
@@ -82,6 +87,23 @@ impl Client {
         let answer: Value = serde_json::from_str(&output(&mut ask).context("pairing")?).context("pairing gave no JSON")?;
         let Some(token) = answer["access_token"].as_str().map(str::to_string) else { bail!("T3 Code refused to pair: {answer}") };
         Ok(Client { origin, token, kind, sent: 0 })
+    }
+
+    pub fn shell(&self) -> Result<Value> {
+        self.http("GET", "/api/orchestration/shell")
+    }
+
+    pub fn launch_in(&mut self, project_id: &str, title: &str, model: Value, text: &str) -> Result<String> {
+        let (command, message, thread) = (self.id(), self.id(), self.id());
+        self.call(
+            "orchestration.launchThread",
+            json!({
+                "commandId": command, "creationSource": self.source(), "threadId": thread, "projectId": project_id, "title": title,
+                "generateTitle": false, "modelSelection": model, "runtimeMode": "full-access", "interactionMode": "default",
+                "workspaceStrategy": { "type": "root" }, "initialMessage": { "messageId": message, "text": text, "attachments": [] },
+            }),
+        )?;
+        Ok(thread)
     }
 
     fn http(&self, method: &str, path: &str) -> Result<Value> {

@@ -294,7 +294,7 @@ fn program(dir: &Path, fits: fn(&str) -> bool) -> Option<PathBuf> {
 }
 
 impl App {
-    fn install(&self, want: &str, tools: &Path, work: Option<&Path>) -> Result<(PathBuf, String)> {
+    pub(crate) fn install(&self, want: &str, tools: &Path, work: Option<&Path>) -> Result<(PathBuf, String)> {
         let (version, url) = match self.source {
             Source::GitHub(repo, asset) => {
                 let version = if want == "latest" { newest_release(repo, None)? } else { want.to_string() };
@@ -1250,7 +1250,7 @@ fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, fold
     bail!("the Codex app kept asking:\n{log}")
 }
 
-struct Page {
+pub(crate) struct Page {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     next: u64,
 }
@@ -1261,7 +1261,7 @@ impl Page {
     }
 
     /// The first of the app's pages and frames that `fits`.
-    fn open_where(port: u16, within: Duration, fits: impl Fn(&Value) -> bool) -> Result<Page> {
+    pub(crate) fn open_where(port: u16, within: Duration, fits: impl Fn(&Value) -> bool) -> Result<Page> {
         let until = Instant::now() + within;
         loop {
             let list = Command::new("curl").args(["-fsS", "-m", "5", &format!("http://127.0.0.1:{port}/json")]).output();
@@ -1300,17 +1300,17 @@ impl Page {
         }
     }
 
-    fn eval(&mut self, expr: &str) -> Result<Value> {
+    pub(crate) fn eval(&mut self, expr: &str) -> Result<Value> {
         let r = self.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }))?;
         Ok(r["result"]["value"].clone())
     }
 
-    fn text(&mut self) -> Result<String> {
+    pub(crate) fn text(&mut self) -> Result<String> {
         Ok(self.eval("document.body ? document.body.innerText : ''")?.as_str().unwrap_or_default().to_string())
     }
 
     /// Waits for any of the texts on the page and gives back the page.
-    fn wait_for(&mut self, any: &[&str], within: Duration) -> Result<String> {
+    pub(crate) fn wait_for(&mut self, any: &[&str], within: Duration) -> Result<String> {
         let until = Instant::now() + within;
         loop {
             let text = self.text()?;
@@ -1325,7 +1325,7 @@ impl Page {
     }
 
     /// A left click in the middle of an element, found by a script that gives back its box.
-    fn click_at(&mut self, find: &str, what: &str) -> Result<()> {
+    pub(crate) fn click_at(&mut self, find: &str, what: &str) -> Result<()> {
         let at = self.eval(&format!("(() => {{ const e = {find}; if (!e) return null; e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"))?;
         let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else { bail!("nothing to click for {what:?}. Page:\n{}", self.text()?) };
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
@@ -1336,7 +1336,7 @@ impl Page {
     }
 
     /// Clicks the smallest visible element whose own text is `label`.
-    fn click(&mut self, label: &str) -> Result<()> {
+    pub(crate) fn click(&mut self, label: &str) -> Result<()> {
         let find = format!(
             "[...document.querySelectorAll('button, a, [role=button], [role=menuitem], [role=option], div, span')]
                .filter(e => {{ const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (e.innerText || '').trim() === {label:?}; }})
@@ -1346,7 +1346,7 @@ impl Page {
     }
 
     /// Clicks `label` until `next` shows, the way a person clicks again when the app was still busy.
-    fn press(&mut self, label: &str, next: &str) -> Result<()> {
+    pub(crate) fn press(&mut self, label: &str, next: &str) -> Result<()> {
         for _ in 0..6 {
             self.click(label)?;
             if self.wait_for(&[next], Duration::from_secs(10)).is_ok() {
@@ -1410,7 +1410,7 @@ impl Page {
         Ok(true)
     }
 
-    fn type_text(&mut self, text: &str) -> Result<()> {
+    pub(crate) fn type_text(&mut self, text: &str) -> Result<()> {
         for c in text.chars() {
             let s = c.to_string();
             self.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": s, "text": s, "unmodifiedText": s }))?;
@@ -1444,7 +1444,7 @@ impl Page {
         bail!("the pasted image never showed. Page:\n{}", self.text()?)
     }
 
-    fn key(&mut self, key: &str) -> Result<()> {
+    pub(crate) fn key(&mut self, key: &str) -> Result<()> {
         let code = match key {
             "Enter" => 13,
             "Backspace" => 8,
@@ -1691,7 +1691,7 @@ fn antigravity_project(page: &mut Page, person: &Person, project: &Path) -> Resu
     Ok(())
 }
 
-const COMPOSER: &str = "(() => { const shown = q => [...document.querySelectorAll(q)].find(e => e.getBoundingClientRect().width > 0); \
+pub(crate) const COMPOSER: &str = "(() => { const shown = q => [...document.querySelectorAll(q)].find(e => e.getBoundingClientRect().width > 0); \
                         return shown('[contenteditable=true]') ?? shown('textarea'); })()";
 
 /// The `remote` scenario: the person types the first turn, leaves the computer, sends the next ones from elsewhere and

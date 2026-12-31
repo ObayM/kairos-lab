@@ -19,7 +19,7 @@ use crate::term::{self, Term};
 
 /// A terminal window: its X window id, console window handle or (macOS) the title it was given.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Window(String);
+pub struct Window(pub String);
 
 pub struct Pane {
     stream: TcpStream,
