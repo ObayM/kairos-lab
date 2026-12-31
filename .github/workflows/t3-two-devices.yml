@@ -280,18 +280,24 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends xvfb openbox x11-utils xclip xdotool xprintidle xterm dbus-x11 libpipewire-0.3-0t64 libxkbcommon-x11-0
+          sudo apt-get install -y -q --no-install-recommends xvfb openbox x11-utils xclip xdotool xprintidle xterm dbus-x11 gnome-keyring libsecret-tools libpipewire-0.3-0t64 libxkbcommon-x11-0
           export DISPLAY=:99
           Xvfb :99 -screen 0 1280x800x24 > /dev/null 2>&1 &
           for i in $(seq 50); do xdpyinfo > /dev/null 2>&1 && break; sleep 0.2; done
           openbox > /dev/null 2>&1 &
           for i in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep 0.2; done
-          mkdir -p "$RUNNER_TEMP/client-out"
-          dbus-run-session -- ./target/release/lab t3-client \
-            --kairosd dist/linux-x86_64/kairosd \
-            --work "$RUNNER_TEMP/work" \
-            --bridge "$RUNNER_TEMP/bridge/bridge.json" \
-            --out "$RUNNER_TEMP/client-out"
+          mkdir -p "$RUNNER_TEMP/client-out" "$RUNNER_TEMP/xdg-run"
+          chmod 700 "$RUNNER_TEMP/xdg-run"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-run"
+          dbus-run-session -- bash -c '
+            mkdir -p "$RUNNER_TEMP/keyrings"
+            eval "$(printf "lab\n" | XDG_DATA_HOME="$RUNNER_TEMP/keyrings" gnome-keyring-daemon --daemonize --unlock --components=secrets 2>/dev/null || true)"
+            ./target/release/lab t3-client \
+              --kairosd dist/linux-x86_64/kairosd \
+              --work "$RUNNER_TEMP/work" \
+              --bridge "$RUNNER_TEMP/bridge/bridge.json" \
+              --out "$RUNNER_TEMP/client-out"
+          '
       - name: run client (Windows)
         if: runner.os == 'Windows'
         shell: bash

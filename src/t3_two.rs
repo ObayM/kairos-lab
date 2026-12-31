@@ -712,7 +712,7 @@ pub fn client(args: &[String]) -> Result<bool> {
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--remote-debugging-port={PORT}"));
     if cfg!(target_os = "linux") {
-        cmd.args(["--no-sandbox", "--disable-gpu", "--password-store=basic"]);
+        cmd.args(["--no-sandbox", "--disable-gpu"]);
     }
     cmd.current_dir(&away).env("HOME", &home).env("USERPROFILE", &home);
     cmd.stdin(Stdio::null()).stdout(app_log.try_clone()?).stderr(app_log);
@@ -802,17 +802,13 @@ pub fn client(args: &[String]) -> Result<bool> {
         note(&mut log, "read olives 15 s");
         person.busy(true);
         sleep(Duration::from_secs(15));
-        person.busy(false);
-
         let done_at = now();
-        shown.push((t3_from, done_at, true));
-        note(&mut log, "done driving");
         let _ = fs::write(out.join("page-end.txt"), page.text().unwrap_or_default());
-
-        sleep(Duration::from_secs(8));
         wait_present_after(&kd, done_at, Duration::from_secs(65));
-        sleep(Duration::from_secs(65));
-        wait_upload(&kd, Duration::from_secs(60));
+        let end = now();
+        person.busy(false);
+        shown.push((t3_from, end, true));
+        note(&mut log, "done driving");
         Ok(())
     })();
 
@@ -820,6 +816,10 @@ pub fn client(args: &[String]) -> Result<bool> {
     let _ = child.kill();
     let _ = child.wait();
     drop(pane);
+    if drove.is_ok() {
+        sleep(Duration::from_secs(5));
+        wait_upload(&kd, Duration::from_secs(75));
+    }
     let _ = daemon.kill();
     let _ = daemon.wait();
 
