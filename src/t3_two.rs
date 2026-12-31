@@ -401,7 +401,8 @@ fn find_t3_window(pid: u32) -> Option<Window> {
 
 #[cfg(windows)]
 fn find_t3_window(pid: u32) -> Option<Window> {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible};
 
     struct Ctx {
@@ -438,75 +439,153 @@ fn note(log: &mut Vec<Value>, what: &str) {
     log.push(json!({ "at": at, "what": what }));
 }
 
-fn pair_desktop(exe: &Path, home: &Path, page: &mut Page, bridge: &Value) -> Result<()> {
-    let t3_url = bridge["t3_url"].as_str().context("no t3_url")?;
-    let host_pair = bridge["t3_host_pair"].as_str().context("no t3_host_pair")?;
+fn finish_onboarding(page: &mut Page) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        let t = page.text().unwrap_or_default();
+        if t.contains("Skip for now") {
+            let _ = page.click("Skip for now");
+            sleep(Duration::from_secs(2));
+            continue;
+        }
+        if t.contains("Start without an agent") {
+            let _ = page.click("Start without an agent");
+            sleep(Duration::from_secs(2));
+            continue;
+        }
+        if t.contains("Start without a project") {
+            let _ = page.click("Start without a project");
+            sleep(Duration::from_secs(2));
+            continue;
+        }
+        if t.contains(THREAD_TITLE) || t.contains("New thread") || t.contains("Settings") {
+            break;
+        }
+        sleep(Duration::from_secs(1));
+    }
+}
+
+fn click_confirm_dialog(page: &mut Page) -> bool {
+    let find = r#"(() => {
+        const dlg = [...document.querySelectorAll('[role=dialog], [role=alertdialog]')].find(d => d.getBoundingClientRect().width > 0);
+        if (!dlg) return null;
+        const btns = [...dlg.querySelectorAll('button')].filter(b => {
+            const r = b.getBoundingClientRect();
+            const txt = (b.innerText || '').trim().toLowerCase();
+            return r.width > 0 && r.height > 0 && !b.disabled && txt && !['cancel', 'close', 'no', 'dismiss'].includes(txt);
+        });
+        return btns[btns.length - 1] || null;
+    })()"#;
+    page.click_at(find, "dialog confirm button").is_ok()
+}
+
+fn pair_desktop(exe: &Path, home: &Path, page: &mut Page, bridge: &Value, out: &Path) -> Result<()> {
+    finish_onboarding(page);
+    let _ = fs::write(out.join("page-onboarded.txt"), page.text().unwrap_or_default());
+
+    let pair_url = bridge["t3_pair_url"].as_str().context("no t3_pair_url")?;
     let direct_pair = bridge["t3_direct_pair"].as_str().context("no t3_direct_pair")?;
+    let t3_url = bridge["t3_url"].as_str().context("no t3_url")?;
 
-    let mut link_cmd = Command::new(exe);
-    link_cmd.arg(host_pair).env("HOME", home).env("USERPROFILE", home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if cfg!(target_os = "linux") {
-        link_cmd.args(["--no-sandbox", "--disable-gpu"]);
-    }
-    let _ = link_cmd.spawn();
-    sleep(Duration::from_secs(4));
+    let send_link = |url: &str| {
+        let mut cmd = Command::new(exe);
+        cmd.arg(url).env("HOME", home).env("USERPROFILE", home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if cfg!(target_os = "linux") {
+            cmd.args(["--no-sandbox", "--disable-gpu"]);
+        }
+        let _ = cmd.spawn();
+    };
 
-    let text = page.text().unwrap_or_default();
-    if text.contains("Skip for now") {
-        let _ = page.click("Skip for now");
-        sleep(Duration::from_secs(2));
-    }
-
-    let until = Instant::now() + Duration::from_secs(25);
+    eprintln!("t3-client: sending t3code://pair?pairingUrl= link");
+    send_link(pair_url);
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut clicked_confirm = false;
     while Instant::now() < until {
         let t = page.text().unwrap_or_default();
         if t.contains(THREAD_TITLE) || t.contains(PROJECT) {
             return Ok(());
         }
-        if t.contains("Add environment") || t.contains("Add server") || t.contains("Connect") {
-            for label in ["Connect", "Add environment", "Add server", "Add", "Confirm", "Allow"] {
-                if t.lines().any(|l| l.trim() == label) {
-                    if page.click(label).is_ok() {
-                        sleep(Duration::from_secs(3));
-                        break;
-                    }
-                }
+        if t.contains("Start without an agent") {
+            let _ = page.click("Start without an agent");
+            sleep(Duration::from_secs(2));
+            continue;
+        }
+        if t.contains("Start without a project") {
+            let _ = page.click("Start without a project");
+            sleep(Duration::from_secs(2));
+            continue;
+        }
+        if !clicked_confirm && (t.contains("trycloudflare.com") || t.contains("Add the backend") || t.contains("Add environment") || t.contains("Pair")) {
+            let _ = fs::write(out.join("page-pair-dialog.txt"), &t);
+            eprintln!("t3-client: pair dialog text:\n{}", t.chars().take(600).collect::<String>());
+            if click_confirm_dialog(page) {
+                clicked_confirm = true;
+                sleep(Duration::from_secs(4));
+                continue;
             }
         }
         sleep(Duration::from_secs(1));
     }
 
-    // Fallback: try the pairingUrl form.
-    let pair_url = bridge["t3_pair_url"].as_str().unwrap_or_default();
-    let mut link_cmd = Command::new(exe);
-    link_cmd.arg(pair_url).env("HOME", home).env("USERPROFILE", home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if cfg!(target_os = "linux") {
-        link_cmd.args(["--no-sandbox", "--disable-gpu"]);
+    let before_fb = page.text().unwrap_or_default();
+    let _ = fs::write(out.join("page-before-fallback.txt"), &before_fb);
+    eprintln!("t3-client: link did not finish pairing, trying Settings UI");
+
+    // Fallback: open Settings -> Environments/Connections -> paste direct pairing URL.
+    let _ = page.click_at(
+        r#"[...document.querySelectorAll('button, a, [role=button]')].find(e => {
+            const l = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.innerText || '')).toLowerCase();
+            return l.includes('settings') && e.getBoundingClientRect().width > 0;
+        })"#,
+        "Settings",
+    );
+    sleep(Duration::from_secs(2));
+    for tab in ["Environments", "Connections", "Sharing & access", "Remote"] {
+        if page.text().unwrap_or_default().contains(tab) {
+            let _ = page.click(tab);
+            sleep(Duration::from_secs(1));
+        }
     }
-    let _ = link_cmd.spawn();
-    sleep(Duration::from_secs(4));
+    let _ = fs::write(out.join("page-settings.txt"), page.text().unwrap_or_default());
+    for btn in ["Add environment", "Add connection", "Add remote", "Pair", "Add server"] {
+        if page.text().unwrap_or_default().contains(btn) {
+            let _ = page.click(btn);
+            sleep(Duration::from_secs(1));
+            break;
+        }
+    }
+    let _ = fs::write(out.join("page-add-env.txt"), page.text().unwrap_or_default());
+    let pasted = page.eval(&format!(
+        r#"(() => {{
+            const inp = [...document.querySelectorAll('input, textarea')].find(e => {{
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }});
+            if (!inp) return false;
+            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(inp), 'value')?.set;
+            inp.focus();
+            if (setter) setter.call(inp, {direct_pair:?}); else inp.value = {direct_pair:?};
+            inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return true;
+        }})()"#
+    ));
+    eprintln!("t3-client: pasted direct_pair into settings input = {pasted:?}");
+    sleep(Duration::from_secs(1));
+    let _ = click_confirm_dialog(page);
+    let _ = page.click("Connect");
+    sleep(Duration::from_secs(5));
 
     let until = Instant::now() + Duration::from_secs(25);
     while Instant::now() < until {
         let t = page.text().unwrap_or_default();
         if t.contains(THREAD_TITLE) || t.contains(PROJECT) {
             return Ok(());
-        }
-        if t.contains("trycloudflare.com") || t.contains("Add environment") || t.contains("Connect") {
-            for label in ["Connect", "Add environment", "Confirm", "Allow", "Add"] {
-                if t.lines().any(|l| l.trim() == label) {
-                    if page.click(label).is_ok() {
-                        sleep(Duration::from_secs(3));
-                        break;
-                    }
-                }
-            }
         }
         sleep(Duration::from_secs(1));
     }
 
     let _ = t3_url;
-    let _ = direct_pair;
     bail!("could not pair desktop app with remote host. Page:\n{}", page.text().unwrap_or_default())
 }
 
@@ -631,7 +710,7 @@ pub fn client(args: &[String]) -> Result<bool> {
         page.wait_for(&["Welcome to T3 Code", "Add more agents", "Skip for now", "Settings", "Add project"], Duration::from_secs(90))?;
         let _ = fs::write(out.join("page-start.txt"), page.text().unwrap_or_default());
 
-        let pair_res = pair_desktop(&exe, &home, &mut page, &bridge);
+        let pair_res = pair_desktop(&exe, &home, &mut page, &bridge, &out);
         let _ = fs::write(out.join("page-after-pair.txt"), page.text().unwrap_or_default());
         pair_res?;
 
@@ -882,6 +961,34 @@ pub fn check(args: &[String]) -> Result<bool> {
 
     let seen = seen_spans(&client_events);
     let busy_seen = meet(&union(busy.clone()), &seen);
+    let a_t3_focus = client_events.iter().filter(|e| matches!(&e.kind, Kind::Focus { app: Some(App::T3Code), .. })).count();
+    let a_other_focus = client_events.iter().filter(|e| matches!(&e.kind, Kind::Focus { app, .. } if !matches!(app, Some(App::T3Code)))).count();
+    let b_marked = host_events.iter().filter(|e| matches!(&e.kind, Kind::Prompt { via: Some(App::T3Code), .. })).count();
+    let b_prompts = host_events.iter().filter(|e| matches!(&e.kind, Kind::Prompt { .. })).count();
+    let b_replies = host_events.iter().filter(|e| matches!(&e.kind, Kind::ReplyDone { .. })).count();
+
+    if !shown.iter().any(|s| s.2) || !shown.iter().any(|s| !s.2) {
+        problems.push("shown.json must include both t3 and away stretches".to_string());
+    }
+    if secs(&union(busy.clone())) < 30.0 {
+        problems.push(format!("script busy time too short ({:.1} s)", secs(&union(busy.clone()))));
+    }
+    if b_prompts < 4 {
+        problems.push(format!("host saw only {b_prompts} prompts, expected at least 4 (seed + 3)"));
+    }
+    if b_marked < 3 {
+        problems.push(format!("host saw only {b_marked} prompts marked via t3_code, expected at least 3"));
+    }
+    if a_t3_focus == 0 {
+        problems.push("client saw no t3_code focus events".to_string());
+    }
+    if a_other_focus == 0 {
+        problems.push("client saw no non-t3_code focus events".to_string());
+    }
+    if secs(&a_union) < 1.0 {
+        problems.push("device A got under 1 s of credit".to_string());
+    }
+
     for (from, to, _) in owed_stretches {
         let want = secs(&meet(&busy_seen, &[(from, to)]));
         let got = secs(&meet(&a_union, &[(from, to)]));
@@ -898,12 +1005,6 @@ pub fn check(args: &[String]) -> Result<bool> {
             problems.push(format!("live upload total {live_total:.1} s differs from rebuild total {rebuilt_total:.1} s"));
         }
     }
-
-    let a_t3_focus = client_events.iter().filter(|e| matches!(&e.kind, Kind::Focus { app: Some(App::T3Code), .. })).count();
-    let a_other_focus = client_events.iter().filter(|e| matches!(&e.kind, Kind::Focus { app, .. } if !matches!(app, Some(App::T3Code)))).count();
-    let b_marked = host_events.iter().filter(|e| matches!(&e.kind, Kind::Prompt { via: Some(App::T3Code), .. })).count();
-    let b_prompts = host_events.iter().filter(|e| matches!(&e.kind, Kind::Prompt { .. })).count();
-    let b_replies = host_events.iter().filter(|e| matches!(&e.kind, Kind::ReplyDone { .. })).count();
 
     let mut by_class: BTreeMap<String, f64> = BTreeMap::new();
     for s in &a_spans {

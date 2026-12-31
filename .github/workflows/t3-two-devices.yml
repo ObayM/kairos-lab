@@ -91,10 +91,10 @@ jobs:
           for i in $(seq 60); do curl -fsS http://127.0.0.1:8787/healthz && break; sleep 1; done
           host_tok="kd_host_$(openssl rand -hex 20)"
           client_tok="kd_client_$(openssl rand -hex 20)"
-          echo "HOST_TOK=$host_tok" >> "$GITHUB_ENV"
-          echo "CLIENT_TOK=$client_tok" >> "$GITHUB_ENV"
           echo "::add-mask::$host_tok"
           echo "::add-mask::$client_tok"
+          echo "HOST_TOK=$host_tok" >> "$GITHUB_ENV"
+          echo "CLIENT_TOK=$client_tok" >> "$GITHUB_ENV"
           h_hash=$(python3 -c "import blake3,sys; print(blake3.blake3(sys.argv[1].encode()).hexdigest())" "$host_tok")
           c_hash=$(python3 -c "import blake3,sys; print(blake3.blake3(sys.argv[1].encode()).hexdigest())" "$client_tok")
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q <<SQL
@@ -153,6 +153,7 @@ jobs:
           retention-days: 1
       - name: wait for client done
         run: |
+          client_failed=0
           for i in $(seq 180); do
             names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | tr -d '\r')
             if echo "$names" | grep -qx "client-done-${{ matrix.system }}"; then
@@ -160,17 +161,28 @@ jobs:
               break
             fi
             if echo "$names" | grep -qx "client-failed-${{ matrix.system }}"; then
-              echo "client failed"
+              echo "client failed (artifact)"
+              client_failed=1
               break
             fi
+            cstate=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name | startswith("client (${{ matrix.system }},")) | "\(.status) \(.conclusion // "")"' | tr -d '\r' | head -1)
+            case "$cstate" in
+              "completed success") echo "client job succeeded"; break ;;
+              completed*) echo "client job ended: $cstate"; client_failed=1; break ;;
+            esac
             sleep 10
           done
+          echo "CLIENT_FAILED=$client_failed" >> "$GITHUB_ENV"
           touch "$RUNNER_TEMP/stop"
-          wait "$(cat "$RUNNER_TEMP/host.pid")" || true
+          for i in $(seq 90); do
+            kill -0 "$(cat "$RUNNER_TEMP/host.pid")" 2>/dev/null || break
+            sleep 2
+          done
           cat "$RUNNER_TEMP/host.log"
       - name: check server spans
         id: check
         run: |
+          set -o pipefail
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-done-${{ matrix.system }}" -D "$RUNNER_TEMP/client-out" || \
             gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-failed-${{ matrix.system }}" -D "$RUNNER_TEMP/client-out" || true
           kill "$(cat "$RUNNER_TEMP/cf-t3.pid")" "$(cat "$RUNNER_TEMP/cf-kairos.pid")" 2>/dev/null || true
@@ -183,9 +195,13 @@ jobs:
           psql "$DATABASE_URL" -tAc "SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT device_id, start_ts, end_ts, project, class, rule FROM spans ORDER BY start_ts, device_id) t;" > "$RUNNER_TEMP/spans-rebuilt.json"
           hdev=$(psql "$DATABASE_URL" -tAc "SELECT id FROM devices WHERE name='host';")
           cdev=$(psql "$DATABASE_URL" -tAc "SELECT id FROM devices WHERE name='client';")
-          if [ ! -f "$RUNNER_TEMP/client-out/shown.json" ]; then
-            echo "client did not finish driving"
+          if [ "${CLIENT_FAILED:-0}" = "1" ] || [ ! -f "$RUNNER_TEMP/client-out/shown.json" ]; then
+            echo "client did not finish driving (failed=${CLIENT_FAILED:-0})"
             ls -la "$RUNNER_TEMP/client-out" || true
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/host-out/host-events.jsonl" ]; then
+            echo "host-events.jsonl missing"
             exit 1
           fi
           ./target/release/lab t3-check \
@@ -271,7 +287,7 @@ jobs:
           openbox > /dev/null 2>&1 &
           for i in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep 0.2; done
           mkdir -p "$RUNNER_TEMP/client-out"
-          ./target/release/lab t3-client \
+          dbus-run-session -- ./target/release/lab t3-client \
             --kairosd dist/linux-x86_64/kairosd \
             --work "$RUNNER_TEMP/work" \
             --bridge "$RUNNER_TEMP/bridge/bridge.json" \
@@ -297,4 +313,5 @@ jobs:
         with:
           name: client-failed-${{ matrix.system }}
           path: ${{ runner.temp }}/client-out
+          if-no-files-found: ignore
           retention-days: 7
