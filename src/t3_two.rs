@@ -565,27 +565,42 @@ fn pair_desktop(_exe: &Path, _home: &Path, page: &mut Page, bridge: &Value, out:
     sleep(Duration::from_secs(6));
     let _ = fs::write(out.join("page-pair-submit.txt"), page.text().unwrap_or_default());
 
-    // Wait for the dialog to close / environment to connect, then go back to threads view.
+    let leave_settings = |page: &mut Page| {
+        for _ in 0..3 {
+            let t = page.text().unwrap_or_default();
+            if !t.contains("Preferences") || !t.contains("Environments") {
+                break;
+            }
+            let _ = page.key("Escape");
+            sleep(Duration::from_millis(800));
+            let t = page.text().unwrap_or_default();
+            if t.contains("Preferences") && t.contains("Environments") {
+                let _ = page.click_at(
+                    r#"[...document.querySelectorAll('button, a, [role=button]')].find(e => {
+                        const r = e.getBoundingClientRect();
+                        const l = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.innerText || '')).trim().toLowerCase();
+                        return r.width > 0 && r.height > 0 && (l === 'back' || l === 'close settings' || l === 'back to app' || l === 'code');
+                    })"#,
+                    "leave settings",
+                );
+                sleep(Duration::from_secs(1));
+            }
+        }
+    };
+
     let until = Instant::now() + Duration::from_secs(40);
     while Instant::now() < until {
         let t = page.text().unwrap_or_default();
-        if t.contains(THREAD_TITLE) || t.contains(PROJECT) {
-            return Ok(());
+        let paired = t.contains("Backend added") || t.contains(THREAD_TITLE) || t.contains(PROJECT);
+        if paired {
+            leave_settings(page);
+            if page.text().unwrap_or_default().contains(THREAD_TITLE) {
+                return Ok(());
+            }
         }
-        // Once pairing succeeds, leave Settings via Escape or clicking the back/Code button.
         let dlg_open = page.eval("!!document.querySelector('[role=dialog], [role=alertdialog]')").unwrap_or(json!(false)) == json!(true);
         if !dlg_open && t.contains("Preferences") && t.contains("Environments") {
-            let _ = page.key("Escape");
-            sleep(Duration::from_secs(1));
-            let _ = page.click_at(
-                r#"[...document.querySelectorAll('button, a, [role=button]')].find(e => {
-                    const r = e.getBoundingClientRect();
-                    const l = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.innerText || '')).trim().toLowerCase();
-                    return r.width > 0 && r.height > 0 && (l === 'back' || l === 'close settings' || l === 'back to app' || l === 'code');
-                })"#,
-                "leave settings",
-            );
-            sleep(Duration::from_secs(2));
+            leave_settings(page);
         }
         sleep(Duration::from_secs(1));
     }
@@ -697,7 +712,7 @@ pub fn client(args: &[String]) -> Result<bool> {
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--remote-debugging-port={PORT}"));
     if cfg!(target_os = "linux") {
-        cmd.args(["--no-sandbox", "--disable-gpu"]);
+        cmd.args(["--no-sandbox", "--disable-gpu", "--password-store=basic"]);
     }
     cmd.current_dir(&away).env("HOME", &home).env("USERPROFILE", &home);
     cmd.stdin(Stdio::null()).stdout(app_log.try_clone()?).stderr(app_log);
