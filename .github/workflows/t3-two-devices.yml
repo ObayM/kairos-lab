@@ -148,7 +148,7 @@ jobs:
       - name: upload bridge
         uses: actions/upload-artifact@v4
         with:
-          name: bridge-${{ matrix.system }}
+          name: bridge-${{ matrix.system }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bridge/bridge.json
           retention-days: 1
       - name: wait for client done
@@ -156,11 +156,11 @@ jobs:
           client_failed=0
           for i in $(seq 180); do
             names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | tr -d '\r')
-            if echo "$names" | grep -qx "client-done-${{ matrix.system }}"; then
+            if echo "$names" | grep -qx "client-done-${{ matrix.system }}-${{ github.run_attempt }}"; then
               echo "client finished"
               break
             fi
-            if echo "$names" | grep -qx "client-failed-${{ matrix.system }}"; then
+            if echo "$names" | grep -qx "client-failed-${{ matrix.system }}-${{ github.run_attempt }}"; then
               echo "client failed (artifact)"
               client_failed=1
               break
@@ -183,8 +183,8 @@ jobs:
         id: check
         run: |
           set -o pipefail
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-done-${{ matrix.system }}" -D "$RUNNER_TEMP/client-out" || \
-            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-failed-${{ matrix.system }}" -D "$RUNNER_TEMP/client-out" || true
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-done-${{ matrix.system }}-${{ github.run_attempt }}" -D "$RUNNER_TEMP/client-out" || \
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "client-failed-${{ matrix.system }}-${{ github.run_attempt }}" -D "$RUNNER_TEMP/client-out" || true
           kill "$(cat "$RUNNER_TEMP/cf-t3.pid")" "$(cat "$RUNNER_TEMP/cf-kairos.pid")" 2>/dev/null || true
           sleep 5
           psql "$DATABASE_URL" -tAc "SELECT COALESCE(json_agg(t), '[]'::json) FROM (SELECT device_id, start_ts, end_ts, project, class, rule FROM spans ORDER BY start_ts, device_id) t;" > "$RUNNER_TEMP/spans-live.json"
@@ -222,7 +222,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: result-${{ matrix.system }}
+          name: result-${{ matrix.system }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/result.txt
             ${{ runner.temp }}/spans-live.json
@@ -269,12 +269,12 @@ jobs:
         shell: bash
         run: |
           for i in $(seq 180); do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | tr -d '\r' | grep -qx "bridge-${{ matrix.system }}"; then
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | tr -d '\r' | grep -qx "bridge-${{ matrix.system }}-${{ github.run_attempt }}"; then
               break
             fi
             sleep 5
           done
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "bridge-${{ matrix.system }}" -D "$RUNNER_TEMP/bridge"
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "bridge-${{ matrix.system }}-${{ github.run_attempt }}" -D "$RUNNER_TEMP/bridge"
           [ -s "$RUNNER_TEMP/bridge/bridge.json" ] || { echo "bridge.json missing"; exit 1; }
       - name: run client (Linux)
         if: runner.os == 'Linux'
@@ -311,13 +311,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: client-done-${{ matrix.system }}
+          name: client-done-${{ matrix.system }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/client-out
           retention-days: 1
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: client-failed-${{ matrix.system }}
+          name: client-failed-${{ matrix.system }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/client-out
           if-no-files-found: ignore
           retention-days: 7
